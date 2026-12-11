@@ -375,6 +375,42 @@ class ScheduleManagerTest {
     }
 
     @Test
+    fun goingBackEndsAnOnWindowThatStartedInTheRepeatedHour() {
+        val config = AppConfig(ApplicationProvider.getApplicationContext()).apply {
+            scheduleEnabled = true
+            screenOnTime = "02:30"
+            screenOffTime = "23:00"
+        }
+        val zone = ZoneId.of("Europe/Warsaw")
+        // 02:59 summer time, just before the clock goes back to 02:00 winter time.
+        val lastSummerMinute = java.time.ZonedDateTime.of(2026, 10, 25, 2, 59, 0, 0, zone)
+            .withEarlierOffsetAtOverlap()
+
+        val window = ScheduleManager.windowAt(config, lastSummerMinute)
+
+        assertTrue(window.on)
+        assertEquals(60_000L, window.millisUntilNextTransition)
+    }
+
+    @Test
+    fun theRepeatedOnTimeStartsTheWindowAgain() {
+        val config = AppConfig(ApplicationProvider.getApplicationContext()).apply {
+            scheduleEnabled = true
+            screenOnTime = "02:30"
+            screenOffTime = "23:00"
+        }
+        val zone = ZoneId.of("Europe/Warsaw")
+        // The second 02:15, in winter time, lies in the OFF window again.
+        val secondPass = java.time.ZonedDateTime.of(2026, 10, 25, 2, 15, 0, 0, zone)
+            .withLaterOffsetAtOverlap()
+
+        val window = ScheduleManager.windowAt(config, secondPass)
+
+        assertFalse(window.on)
+        assertEquals(15 * 60_000L, window.millisUntilNextTransition)
+    }
+
+    @Test
     fun theWindowAndItsTransitionComeFromOneClockSample() {
         val config = AppConfig(ApplicationProvider.getApplicationContext()).apply {
             scheduleEnabled = true

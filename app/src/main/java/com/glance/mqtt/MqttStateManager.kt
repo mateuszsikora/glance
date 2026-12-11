@@ -230,8 +230,15 @@ class MqttStateManager(
         val unsubscribe = obsoleteSubscriptions()
         val expected = discoveryTopics.size + if (unsubscribe.isEmpty()) 0 else 1
         val unsubscribed = AtomicBoolean(unsubscribe.isEmpty())
+        /**
+         * Orders [finish] queueing the session cleanup with a discovery removal confirming late:
+         * one that arrives once the removal has finished leaves the queue alone, or it could
+         * cancel that cleanup, which shares its topic. A late confirmation only leaves an entry
+         * queued that a later connection removes again, which does no harm.
+         */
+        val queueLock = Any()
 
-        fun finish() {
+        fun finish(): Unit = synchronized(queueLock) {
             if (!completed.compareAndSet(false, true)) return
             mainHandler.removeCallbacks(timeout)
             val outstanding = discoveryTopics.filterNot(removed::contains)
@@ -257,8 +264,12 @@ class MqttStateManager(
 
         fun settle(topic: String, delivered: Boolean) {
             if (delivered) {
-                removed.add(topic)
-                config.markDiscoveryCleanupComplete(cleanupServerUri, topic)
+                synchronized(queueLock) {
+                    if (!completed.get()) {
+                        removed.add(topic)
+                        config.markDiscoveryCleanupComplete(cleanupServerUri, topic)
+                    }
+                }
             }
             settleOne()
         }

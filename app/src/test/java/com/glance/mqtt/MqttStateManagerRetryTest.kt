@@ -410,6 +410,26 @@ class MqttStateManagerRetryTest {
     }
 
     @Test
+    fun aDiscoveryRemovalConfirmedAfterTheTimeoutLeavesTheSessionCleanupQueued() {
+        fake.connectionSucceeds(reconnect = false)
+        config.mqttEnabled = false
+
+        manager.removeDiscovery()
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(3))
+        // The removal of the light's discovery entry, whose topic the session cleanup shares.
+        fake.publishListeners.forEach { it.onSuccess(null) }
+        fake.unsubscribeListeners.single().onSuccess(null)
+        shadowOf(Looper.getMainLooper()).idle()
+
+        val serverUri = MqttEndpoint.serverUri(config.mqttBrokerHost, config.mqttBrokerPort)
+        assertTrue(
+            config.pendingDiscoveryCleanupTopics(serverUri).contains(
+                "homeassistant/light/glance_${MqttContract.sanitizeId(config.mqttDeviceId)}/config"
+            )
+        )
+    }
+
+    @Test
     fun aSuccessfulCleanupQueuesNothing() {
         fake.connectionSucceeds(reconnect = false)
         config.mqttEnabled = false

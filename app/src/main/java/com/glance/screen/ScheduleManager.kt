@@ -309,6 +309,8 @@ class ScheduleManager(
         private val DEFAULT_ON_TIME = LocalTime.of(6, 0)
         private val DEFAULT_OFF_TIME = LocalTime.of(23, 0)
         private val DEFAULT_QUIET_TIME = LocalTime.parse(MaintenanceSettings.DEFAULT_QUIET_TIME)
+        /** Both times occur within any two days; the third covers an offset change between. */
+        private const val TRANSITION_HORIZON_DAYS = 3L
 
         /**
          * Whether [now] lies inside the screen schedule's ON window; always true without a
@@ -340,34 +342,55 @@ class ScheduleManager(
             val onTime = parseTime(config.screenOnTime, DEFAULT_ON_TIME)
             val offTime = parseTime(config.screenOffTime, DEFAULT_OFF_TIME)
             if (onTime == offTime) return ScheduleWindow(on = true, millisUntilNextTransition = null)
+            val on = SchedulePolicy.shouldBeOn(now.toLocalTime(), onTime, offTime)
             return ScheduleWindow(
-                on = SchedulePolicy.shouldBeOn(now.toLocalTime(), onTime, offTime),
-                millisUntilNextTransition = minOf(millisUntil(onTime, now), millisUntil(offTime, now))
+                on = on,
+                millisUntilNextTransition = millisUntilWindowChanges(now, on, onTime, offTime)
             )
         }
 
-        private fun millisUntil(time: LocalTime, now: ZonedDateTime): Long {
-            var date = now.toLocalDate()
-            var next = instantOf(date.atTime(time), now.zone)
-            while (!next.isAfter(now)) {
-                date = date.plusDays(1)
-                next = instantOf(date.atTime(time), now.zone)
-            }
-            return Duration.between(now, next).toMillis()
-        }
-
         /**
-         * When the local clock first reads [local] or later, as [SchedulePolicy] judges it: a
-         * time skipped by a forward offset change is reached the moment the gap ends (02:30 on a
-         * night the clock jumps from 02:00 to 03:00 is 03:00), and a time that repeats is reached
-         * at its first occurrence.
+         * The first instant after [now] at which [SchedulePolicy], reading the local clock,
+         * leaves the window [on]. Between offset changes the local clock only moves forward, so
+         * the window can change only where it reads one of the two times or where the offset
+         * changes: each occurrence of the ON and OFF times (both of a time that repeats when the
+         * clock goes back, and for a time skipped when it jumps forward, the end of that gap),
+         * and each offset change itself, where the clock jumps across a time. A candidate counts
+         * only if the window there differs, so going back from 02:59 to 02:00 across an 02:30 ON
+         * time ends the ON window, and the repeated 02:30 starts it again.
          */
-        private fun instantOf(local: LocalDateTime, zone: ZoneId): ZonedDateTime {
+        private fun millisUntilWindowChanges(
+            now: ZonedDateTime,
+            on: Boolean,
+            onTime: LocalTime,
+            offTime: LocalTime
+        ): Long? {
+            val zone = now.zone
             val rules = zone.rules
-            if (rules.getValidOffsets(local).isEmpty()) {
-                return rules.getTransition(local).instant.atZone(zone)
+            val horizon = now.toInstant().plus(Duration.ofDays(TRANSITION_HORIZON_DAYS))
+            val candidates = mutableListOf<ZonedDateTime>()
+            for (day in 0L until TRANSITION_HORIZON_DAYS) {
+                val date = now.toLocalDate().plusDays(day)
+                for (time in listOf(onTime, offTime)) {
+                    val local = date.atTime(time)
+                    val offsets = rules.getValidOffsets(local)
+                    if (offsets.isEmpty()) {
+                        candidates += rules.getTransition(local).instant.atZone(zone)
+                    } else {
+                        offsets.forEach { candidates += ZonedDateTime.ofStrict(local, it, zone) }
+                    }
+                }
             }
-            return ZonedDateTime.ofLocal(local, zone, null)
+            var offsetChange = rules.nextTransition(now.toInstant())
+            while (offsetChange != null && offsetChange.instant.isBefore(horizon)) {
+                candidates += offsetChange.instant.atZone(zone)
+                offsetChange = rules.nextTransition(offsetChange.instant)
+            }
+            return candidates
+                .filter { it.isAfter(now) }
+                .sortedBy { it.toInstant() }
+                .firstOrNull { SchedulePolicy.shouldBeOn(it.toLocalTime(), onTime, offTime) != on }
+                ?.let { Duration.between(now, it).toMillis() }
         }
 
         private fun parseTime(value: String, fallback: LocalTime): LocalTime {
