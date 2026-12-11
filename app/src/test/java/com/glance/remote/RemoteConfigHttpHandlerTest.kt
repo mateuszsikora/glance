@@ -656,6 +656,40 @@ class RemoteConfigHttpHandlerTest {
     }
 
     @Test
+    fun theWakeIntervalsShowTheirDefaultsAndRoundTrip() {
+        val keepAlive = MqttKeepAliveSettings(ApplicationProvider.getApplicationContext(), manufacturer = "HUAWEI")
+        val handler = RemoteConfigHttpHandler(config, { changes++ }, keepAliveSettings = keepAlive)
+        val cookie = login(handler)
+        val page = handler.handle(get("/", cookie)).text()
+        assertTrue(page.contains("name=\"mqttWakeMinutesScheduledOn\"><option value=\"0\">With the keep-alive only</option><option value=\"1\" selected>"))
+        assertTrue(page.contains("name=\"mqttWakeMinutesScheduledOff\"><option value=\"0\" selected>"))
+
+        val changed = validSettings(csrf(handler, cookie)) + mapOf(
+            "mqttWakeMinutesScheduledOn" to "2",
+            "mqttWakeMinutesScheduledOff" to "15"
+        )
+        assertEquals(303, handler.handle(post("/save", changed, cookie)).status)
+
+        assertEquals(2, keepAlive.wakeMinutesScheduledOn)
+        assertEquals(15, keepAlive.wakeMinutesScheduledOff)
+        // A form without the fields keeps them.
+        assertEquals(303, handler.handle(post("/save", validSettings(csrf(handler, cookie)), cookie)).status)
+        assertEquals(2, keepAlive.wakeMinutesScheduledOn)
+    }
+
+    @Test
+    fun aWakeIntervalThatIsNotOfferedIsRejected() {
+        val handler = handler()
+        val cookie = login(handler)
+
+        val invalid = validSettings(csrf(handler, cookie)) + mapOf("mqttWakeMinutesScheduledOn" to "3")
+        val response = handler.handle(post("/save", invalid, cookie))
+
+        assertEquals(400, response.status)
+        assertTrue(response.text().contains("Unknown MQTT wake interval."))
+    }
+
+    @Test
     fun recoveryBuildsHideTheKeepAliveSwitchAndLeaveItAlone() {
         val keepAlive = MqttKeepAliveSettings(ApplicationProvider.getApplicationContext())
         keepAlive.alarmClockWhileDisplayOff = true
@@ -663,6 +697,7 @@ class RemoteConfigHttpHandlerTest {
         val cookie = login(handler)
 
         assertFalse(handler.handle(get("/", cookie)).text().contains("mqttAlarmClockKeepAlive"))
+        assertFalse(handler.handle(get("/", cookie)).text().contains("mqttWakeMinutes"))
         assertEquals(303, handler.handle(post("/save", validSettings(csrf(handler, cookie)), cookie)).status)
 
         assertTrue(keepAlive.alarmClockWhileDisplayOff)

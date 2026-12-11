@@ -12,7 +12,9 @@ data class MqttTopics(
     val homeAssistantStatus: String,
     val batteryDiscovery: String,
     val chargingDiscovery: String,
-    val batteryState: String
+    val batteryState: String,
+    /** Not retained and read by no one; the broker's acknowledgement is all it is for. */
+    val probe: String
 ) {
     /** Every retained discovery entry Glance owns, in the order it publishes and removes them. */
     val discoveryTopics: List<String>
@@ -48,7 +50,8 @@ object MqttContract {
             homeAssistantStatus = "$prefix/status",
             batteryDiscovery = "$prefix/sensor/glance_$deviceId/battery/config",
             chargingDiscovery = "$prefix/binary_sensor/glance_$deviceId/charging/config",
-            batteryState = "glance/$deviceId/battery/state"
+            batteryState = "glance/$deviceId/battery/state",
+            probe = "glance/$deviceId/probe"
         )
     }
 

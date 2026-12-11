@@ -304,4 +304,125 @@ class ScheduleManagerTest {
 
     private fun ShadowAlarmManager.ScheduledAlarm.localTime(): LocalTime =
         Instant.ofEpochMilli(triggerAtMs).atZone(ZoneId.systemDefault()).toLocalTime()
+
+    @Test
+    fun scheduledOnFollowsTheWindowAndHoldsAllDayWithoutASchedule() {
+        val config = AppConfig(ApplicationProvider.getApplicationContext()).apply {
+            scheduleEnabled = false
+            screenOnTime = "06:25"
+            screenOffTime = "23:20"
+        }
+        assertTrue(ScheduleManager.scheduledOn(config, LocalTime.of(3, 0)))
+
+        config.scheduleEnabled = true
+        assertFalse(ScheduleManager.scheduledOn(config, LocalTime.of(3, 0)))
+        assertTrue(ScheduleManager.scheduledOn(config, LocalTime.of(6, 25)))
+        assertFalse(ScheduleManager.scheduledOn(config, LocalTime.of(23, 20)))
+    }
+
+    @Test
+    fun theNextTransitionIsTheNearerOfTheTwoTimes() {
+        val config = AppConfig(ApplicationProvider.getApplicationContext()).apply {
+            scheduleEnabled = true
+            screenOnTime = "06:25"
+            screenOffTime = "23:20"
+        }
+        val zone = ZoneId.of("Europe/Warsaw")
+        fun at(hour: Int, minute: Int) = java.time.ZonedDateTime.of(2026, 12, 10, hour, minute, 0, 0, zone)
+
+        assertEquals(25 * 60_000L, ScheduleManager.millisUntilNextTransition(config, at(6, 0)))
+        assertEquals(20 * 60_000L, ScheduleManager.millisUntilNextTransition(config, at(23, 0)))
+        // Past both times today, the ON time tomorrow is next.
+        assertEquals((6 * 60 + 55) * 60_000L, ScheduleManager.millisUntilNextTransition(config, at(23, 30)))
+        // Exactly at a transition, the next one is the other time.
+        assertEquals((16 * 60 + 55) * 60_000L, ScheduleManager.millisUntilNextTransition(config, at(6, 25)))
+
+        config.scheduleEnabled = false
+        assertNull(ScheduleManager.millisUntilNextTransition(config, at(6, 0)))
+    }
+
+    @Test
+    fun aTimeSkippedByTheSpringForwardIsReachedWhenTheGapEnds() {
+        val config = AppConfig(ApplicationProvider.getApplicationContext()).apply {
+            scheduleEnabled = true
+            screenOnTime = "02:30"
+            screenOffTime = "23:00"
+        }
+        val zone = ZoneId.of("Europe/Warsaw")
+        // On 2026-03-29 the clock jumps from 02:00 to 03:00; the schedule reads 03:00 as ON.
+        val before = java.time.ZonedDateTime.of(2026, 3, 29, 1, 59, 0, 0, zone)
+
+        val window = ScheduleManager.windowAt(config, before)
+
+        assertFalse(window.on)
+        assertEquals(60_000L, window.millisUntilNextTransition)
+        assertTrue(ScheduleManager.windowAt(config, before.plusMinutes(1)).on)
+    }
+
+    @Test
+    fun aRepeatedTimeIsReachedAtItsFirstOccurrence() {
+        val config = AppConfig(ApplicationProvider.getApplicationContext()).apply {
+            scheduleEnabled = true
+            screenOnTime = "02:30"
+            screenOffTime = "23:00"
+        }
+        val zone = ZoneId.of("Europe/Warsaw")
+        // On 2026-10-25 the clock goes back from 03:00 to 02:00, so 02:30 happens twice.
+        val before = java.time.ZonedDateTime.of(2026, 10, 25, 2, 0, 0, 0, zone)
+            .withEarlierOffsetAtOverlap()
+
+        assertEquals(30 * 60_000L, ScheduleManager.millisUntilNextTransition(config, before))
+    }
+
+    @Test
+    fun goingBackEndsAnOnWindowThatStartedInTheRepeatedHour() {
+        val config = AppConfig(ApplicationProvider.getApplicationContext()).apply {
+            scheduleEnabled = true
+            screenOnTime = "02:30"
+            screenOffTime = "23:00"
+        }
+        val zone = ZoneId.of("Europe/Warsaw")
+        // 02:59 summer time, just before the clock goes back to 02:00 winter time.
+        val lastSummerMinute = java.time.ZonedDateTime.of(2026, 10, 25, 2, 59, 0, 0, zone)
+            .withEarlierOffsetAtOverlap()
+
+        val window = ScheduleManager.windowAt(config, lastSummerMinute)
+
+        assertTrue(window.on)
+        assertEquals(60_000L, window.millisUntilNextTransition)
+    }
+
+    @Test
+    fun theRepeatedOnTimeStartsTheWindowAgain() {
+        val config = AppConfig(ApplicationProvider.getApplicationContext()).apply {
+            scheduleEnabled = true
+            screenOnTime = "02:30"
+            screenOffTime = "23:00"
+        }
+        val zone = ZoneId.of("Europe/Warsaw")
+        // The second 02:15, in winter time, lies in the OFF window again.
+        val secondPass = java.time.ZonedDateTime.of(2026, 10, 25, 2, 15, 0, 0, zone)
+            .withLaterOffsetAtOverlap()
+
+        val window = ScheduleManager.windowAt(config, secondPass)
+
+        assertFalse(window.on)
+        assertEquals(15 * 60_000L, window.millisUntilNextTransition)
+    }
+
+    @Test
+    fun theWindowAndItsTransitionComeFromOneClockSample() {
+        val config = AppConfig(ApplicationProvider.getApplicationContext()).apply {
+            scheduleEnabled = true
+            screenOnTime = "06:25"
+            screenOffTime = "23:20"
+        }
+        val zone = ZoneId.of("Europe/Warsaw")
+        val justBefore = java.time.ZonedDateTime.of(2026, 12, 10, 23, 19, 59, 0, zone)
+
+        val window = ScheduleManager.windowAt(config, justBefore)
+
+        assertTrue(window.on)
+        assertEquals(1_000L, window.millisUntilNextTransition)
+    }
 }

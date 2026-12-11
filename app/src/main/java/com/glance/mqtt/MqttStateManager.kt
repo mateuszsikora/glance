@@ -9,6 +9,8 @@ import com.glance.BuildConfig
 import com.glance.battery.BatteryStatus
 import com.glance.config.AppConfig
 import com.glance.diagnostics.Diagnostics
+import com.glance.screen.ScheduleManager
+import com.glance.screen.ScheduleWindow
 import org.eclipse.paho.client.mqttv3.IMqttActionListener
 import org.eclipse.paho.client.mqttv3.IMqttDeliveryToken
 import org.eclipse.paho.client.mqttv3.IMqttToken
@@ -43,7 +45,14 @@ class MqttStateManager(
     /** Test seam; builds the Paho client from the server URI, client ID and ping sender. */
     private val clientFactory: (String, String, AlarmPingSender) -> MqttAsyncClient =
         ::createClient,
-    private val journal: (String) -> Unit = { Diagnostics.record(it) }
+    private val journal: (String) -> Unit = { Diagnostics.record(it) },
+    /** Test seam; the screen schedule's current window and its next transition. */
+    private val scheduleWindow: () -> ScheduleWindow = { ScheduleManager.windowAt(config) },
+    /**
+     * False in recovery builds, whose panel hides the wake intervals, so nothing could turn the
+     * wakeups off there.
+     */
+    private val wakeAvailable: Boolean = !BuildConfig.RESTORE_BUILD
 ) {
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -61,6 +70,11 @@ class MqttStateManager(
     @Volatile private var connecting = false
     private var initialReconnectAttempt = 0
     private var cleanupOnly = false
+    /**
+     * The first connection starts with a clean session: a cleanup is pending, so the broker may
+     * still hold a session the old configuration left, with commands queued while MQTT was off.
+     */
+    private var cleanStart = false
     /** Whether a session was ever up; from then on Paho owns reconnecting. */
     @Volatile private var connectedOnce = false
     private val initialRetry = Runnable { connectWithInitialRetry() }
@@ -73,6 +87,15 @@ class MqttStateManager(
      * and an attempt failing within its 10 s timeout that is rare, and it costs one attempt.
      */
     @Volatile private var alarmsDuringOneAttempt = 0
+    /** A wake probe awaits its acknowledgement; main thread only. */
+    private var probeInFlight = false
+    /**
+     * Counts probes, so a late acknowledgement settles only its own. After a forced disconnect
+     * Paho sends an unacknowledged QoS 1 publish again on the next connection, and its token can
+     * then complete during a later probe.
+     */
+    private var probeGeneration = 0
+    private val probeTimeout = Runnable { abandonUnansweredProbe() }
 
     /**
      * Backs up both reconnect paths, which stop while the processor sleeps or EMUI freezes
@@ -84,6 +107,17 @@ class MqttStateManager(
             clientId,
             alarmClockWhileDisplayOff = { keepAliveSettings.alarmClockWhileDisplayOff },
             onRetry = ::retryFromAlarm
+        )
+    }
+
+    /** Checks the session while the display is off, so a kept command arrives; see [MqttWakeAlarm]. */
+    private val wakeAlarm by lazy {
+        MqttWakeAlarm(
+            context,
+            clientId,
+            alarmClockWhileDisplayOff = { keepAliveSettings.alarmClockWhileDisplayOff },
+            nextDelayMs = ::nextWakeDelayMs,
+            onWake = ::wakeFromAlarm
         )
     }
 
@@ -101,6 +135,7 @@ class MqttStateManager(
                 return
             }
             cleanupOnly = !config.mqttEnabled
+            cleanStart = pendingCleanup
             val alarmPingSender = AlarmPingSender(
                 context,
                 clientId,
@@ -113,9 +148,11 @@ class MqttStateManager(
             connectOptions = buildConnectOptions()
             connectedOnce = false
             alarmsDuringOneAttempt = 0
+            probeInFlight = false
             running = true
             // Armed until the first connection, so an attempt that hangs is retried as well.
             reconnectAlarm.start()
+            if (!cleanupOnly && wakeAvailable) wakeAlarm.start()
             connectWithInitialRetry()
         } catch (e: Exception) {
             running = false
@@ -126,6 +163,7 @@ class MqttStateManager(
     fun stop() {
         synchronized(retryAlarmLock) { running = false }
         connecting = false
+        probeInFlight = false
         mainHandler.removeCallbacksAndMessages(null)
 
         val mqttClient = client
@@ -160,11 +198,14 @@ class MqttStateManager(
         // released here instead of leaking into the next manager instance.
         alarmPingSender?.stop()
         reconnectAlarm.stop()
+        wakeAlarm.stop()
         Log.i(TAG, "MQTT manager stopped")
     }
 
     /**
-     * Removes every retained discovery entry before switching prefix/device configuration.
+     * Removes every retained discovery entry before switching prefix/device configuration, and
+     * leaves the subscriptions the new configuration no longer uses ([obsoleteSubscriptions]), so
+     * the persistent session stops queueing for them. [onComplete] runs once both are settled.
      */
     fun removeDiscovery(onComplete: () -> Unit = {}) {
         val cleanupServerUri = runCatching { serverUri }.getOrNull()
@@ -186,8 +227,18 @@ class MqttStateManager(
         val settled = AtomicInteger(0)
         val completed = AtomicBoolean(false)
         lateinit var timeout: Runnable
+        val unsubscribe = obsoleteSubscriptions()
+        val expected = discoveryTopics.size + if (unsubscribe.isEmpty()) 0 else 1
+        val unsubscribed = AtomicBoolean(unsubscribe.isEmpty())
+        /**
+         * Orders [finish] queueing the session cleanup with a discovery removal confirming late:
+         * one that arrives once the removal has finished leaves the queue alone, or it could
+         * cancel that cleanup, which shares its topic. A late confirmation only leaves an entry
+         * queued that a later connection removes again, which does no harm.
+         */
+        val queueLock = Any()
 
-        fun finish() {
+        fun finish(): Unit = synchronized(queueLock) {
             if (!completed.compareAndSet(false, true)) return
             mainHandler.removeCallbacks(timeout)
             val outstanding = discoveryTopics.filterNot(removed::contains)
@@ -197,15 +248,30 @@ class MqttStateManager(
                 outstanding.forEach { config.queueDiscoveryCleanup(cleanupServerUri, it) }
                 Log.w(TAG, "${outstanding.size} discovery entries queued for retry")
             }
+            if (!unsubscribed.get()) {
+                // The broker may still hold those subscriptions and queue for them. A queued
+                // removal makes the next start connect once with a clean session, which ends the
+                // session even with MQTT switched off; removing the entry again does no harm.
+                config.queueDiscoveryCleanup(cleanupServerUri, topics.discovery)
+                Log.w(TAG, "MQTT session cleanup queued for retry")
+            }
             mainHandler.post(onComplete)
+        }
+
+        fun settleOne() {
+            if (settled.incrementAndGet() == expected) finish()
         }
 
         fun settle(topic: String, delivered: Boolean) {
             if (delivered) {
-                removed.add(topic)
-                config.markDiscoveryCleanupComplete(cleanupServerUri, topic)
+                synchronized(queueLock) {
+                    if (!completed.get()) {
+                        removed.add(topic)
+                        config.markDiscoveryCleanupComplete(cleanupServerUri, topic)
+                    }
+                }
             }
-            if (settled.incrementAndGet() == discoveryTopics.size) finish()
+            settleOne()
         }
 
         timeout = Runnable { finish() }
@@ -239,6 +305,46 @@ class MqttStateManager(
                 settle(topic, delivered = false)
             }
         }
+
+        if (unsubscribe.isNotEmpty()) {
+            try {
+                mqttClient.unsubscribe(
+                    unsubscribe.toTypedArray(),
+                    null,
+                    object : IMqttActionListener {
+                        override fun onSuccess(asyncActionToken: IMqttToken?) {
+                            Log.i(TAG, "Left ${unsubscribe.size} MQTT subscriptions of the old configuration")
+                            unsubscribed.set(true)
+                            settleOne()
+                        }
+
+                        override fun onFailure(asyncActionToken: IMqttToken?, exception: Throwable?) {
+                            Log.w(TAG, "MQTT unsubscribe failed (${failureKind(exception)})")
+                            settleOne()
+                        }
+                    }
+                )
+            } catch (e: MqttException) {
+                Log.w(TAG, "Unable to unsubscribe from MQTT (${failureKind(e)})")
+                settleOne()
+            }
+        }
+    }
+
+    /**
+     * Subscriptions the persistent session holds that the configuration about to be applied no
+     * longer uses: all of them when MQTT is switched off or moves to another broker, the old
+     * status topic when the discovery prefix changes. The broker would otherwise keep them and
+     * queue messages for them indefinitely. The client ID never changes, as the device ID does not.
+     */
+    private fun obsoleteSubscriptions(): List<String> {
+        val current = listOf(topics.command, topics.homeAssistantStatus)
+        val nextServerUri = runCatching {
+            MqttEndpoint.serverUri(config.mqttBrokerHost, config.mqttBrokerPort)
+        }.getOrNull()
+        if (!config.mqttEnabled || nextServerUri != serverUri) return current
+        val next = MqttContract.topics(config.mqttDiscoveryPrefix, deviceId)
+        return current - setOf(next.command, next.homeAssistantStatus)
     }
 
     fun publishCurrentState() {
@@ -337,6 +443,124 @@ class MqttStateManager(
         if (startAttempt(mqttClient)) journal("MQTT retry alarm: reconnecting")
     }
 
+    /**
+     * Delay to the next wakeup with the display off: the interval set for the screen schedule's
+     * current window, or sooner the start of the next window when that one has an interval of its
+     * own, so wakeups begin there although the display stayed off across the transition. 0 when
+     * neither window asks for wakeups more often than the keep-alive.
+     */
+    private fun nextWakeDelayMs(): Long {
+        val keepAliveMs = keepAliveSeconds(keepAliveSettings.alarmClockWhileDisplayOff) * 1_000L
+        fun intervalMs(minutes: Int): Long =
+            (minutes * 60_000L).takeIf { it in 1 until keepAliveMs } ?: 0L
+
+        val window = scheduleWindow()
+        val on = window.on
+        val here = intervalMs(
+            if (on) keepAliveSettings.wakeMinutesScheduledOn else keepAliveSettings.wakeMinutesScheduledOff
+        )
+        val there = intervalMs(
+            if (on) keepAliveSettings.wakeMinutesScheduledOff else keepAliveSettings.wakeMinutesScheduledOn
+        )
+        // The slack lands the wakeup inside the next window rather than on its edge.
+        val nextWindow = window.millisUntilNextTransition
+            ?.takeIf { there > 0L }
+            ?.plus(WINDOW_SLACK_MS)
+        return listOfNotNull(here.takeIf { it > 0L }, nextWindow).minOrNull() ?: 0L
+    }
+
+    /**
+     * Runs on the main thread when the wake alarm fires with the display off. A session that is
+     * down reconnects now instead of on the retry alarm's backoff, and the broker hands over the
+     * commands it kept in the persistent session. One that looks up is probed: EMUI may have closed
+     * its socket while Glance was frozen, and Paho would only notice on the next keep-alive.
+     */
+    private fun wakeFromAlarm() {
+        val mqttClient = client ?: return
+        if (!running) return
+        if (!mqttClient.isConnected) {
+            if (startAttempt(mqttClient)) {
+                Log.i(TAG, "Reconnecting to MQTT on the wake alarm")
+                journal("MQTT wake: reconnecting")
+            }
+            return
+        }
+        probe(mqttClient)
+    }
+
+    /**
+     * Publishes an empty, unretained message at QoS 1 to [MqttTopics.probe], which nothing reads
+     * and Home Assistant does not see, and waits for the broker's acknowledgement.
+     * A socket that is gone fails the publish, and Paho reports the loss and reconnects; one that
+     * swallows it silently is abandoned after [PROBE_TIMEOUT_MS].
+     */
+    private fun probe(mqttClient: MqttAsyncClient) {
+        if (probeInFlight) return
+        probeInFlight = true
+        val generation = ++probeGeneration
+        mainHandler.postDelayed(probeTimeout, PROBE_TIMEOUT_MS)
+        fun settled(answered: Boolean) = mainHandler.post {
+            if (generation != probeGeneration || !probeInFlight) return@post
+            mainHandler.removeCallbacks(probeTimeout)
+            probeInFlight = false
+            if (answered) wakeAlarm.settle()
+        }
+        try {
+            mqttClient.publish(
+                topics.probe,
+                message("", retained = false),
+                null,
+                object : IMqttActionListener {
+                    override fun onSuccess(asyncActionToken: IMqttToken?) {
+                        settled(answered = true)
+                    }
+
+                    override fun onFailure(asyncActionToken: IMqttToken?, exception: Throwable?) {
+                        // A lost connection also reaches connectionLost, which starts the retries.
+                        Log.w(TAG, "MQTT wake probe failed (${failureKind(exception)})")
+                        journal("MQTT wake: probe failed (${failureKind(exception)})")
+                        settled(answered = false)
+                    }
+                }
+            )
+        } catch (e: MqttException) {
+            Log.w(TAG, "MQTT wake probe could not be sent (${failureKind(e)})")
+            mainHandler.removeCallbacks(probeTimeout)
+            probeInFlight = false
+        }
+    }
+
+    /** The broker never acknowledged the probe: drop the socket and connect again. */
+    private fun abandonUnansweredProbe() {
+        probeInFlight = false
+        val mqttClient = client ?: return
+        if (!running || !mqttClient.isConnected) return
+        Log.w(TAG, "MQTT wake probe unanswered; reconnecting")
+        journal("MQTT wake: probe unanswered; reconnecting")
+        try {
+            mqttClient.disconnectForcibly(0L, 0L, false)
+        } catch (e: Exception) {
+            Log.w(TAG, "MQTT session could not be dropped (${failureKind(e)})")
+        }
+        // A forced disconnect counts as the app's own, so neither Paho nor connectionLost retries.
+        startRetryAlarm()
+        reconnectAfterAbandon(mqttClient, RECONNECT_AFTER_ABANDON_TRIES)
+    }
+
+    /**
+     * Paho may still be disconnecting just after [MqttAsyncClient.disconnectForcibly], until its
+     * receiver wakes from its socket read timeout, and refuses to reconnect meanwhile. Trying again
+     * shortly keeps the reconnect inside the wake lock instead of leaving it to the retry alarm.
+     */
+    private fun reconnectAfterAbandon(mqttClient: MqttAsyncClient, triesLeft: Int) {
+        if (!running || client !== mqttClient || mqttClient.isConnected) return
+        if (startAttempt(mqttClient) || triesLeft <= 1) return
+        mainHandler.postDelayed(
+            { reconnectAfterAbandon(mqttClient, triesLeft - 1) },
+            RECONNECT_AFTER_ABANDON_DELAY_MS
+        )
+    }
+
     /** Starts a connection attempt now; false when one is already running. */
     private fun startAttempt(mqttClient: MqttAsyncClient): Boolean {
         if (!connectedOnce) {
@@ -375,7 +599,12 @@ class MqttStateManager(
             // unseen by the listener above; the retry alarm could then never tell an attempt
             // still running from a new one. Mosquitto and other current brokers speak 3.1.1.
             mqttVersion = MqttConnectOptions.MQTT_VERSION_3_1_1
-            isCleanSession = true
+            // A persistent session: while Glance is frozen with the display off, the broker keeps
+            // the subscriptions and queues the QoS 1 commands Home Assistant sends, and hands them
+            // over on the next connection instead of dropping them. The client ID is stable per
+            // device. A cleanup-only connection, with MQTT switched off, ends the session instead,
+            // and so does the first connection while a cleanup is pending ([cleanStart]).
+            isCleanSession = cleanupOnly || cleanStart
             connectionTimeout = 10
             // Read on every connection: a settings save reconnects, so a changed switch applies.
             keepAliveInterval = keepAliveSeconds(keepAliveSettings.alarmClockWhileDisplayOff)
@@ -405,9 +634,18 @@ class MqttStateManager(
             connecting = false
             initialReconnectAttempt = 0
             connectedOnce = true
+            if (cleanStart && !cleanupOnly) {
+                // The stale session is gone; Paho reuses these options for its reconnects, so
+                // every later connection is persistent again and resubscribes below.
+                cleanStart = false
+                connectOptions?.isCleanSession = false
+            }
             mainHandler.removeCallbacks(initialRetry)
-            reconnectAlarm.stop()
+            // Kept briefly, for the commands the broker hands over right after accepting.
+            reconnectAlarm.stop(settle = true)
             alarmsDuringOneAttempt = 0
+            // Paho's callback thread; the wake alarm belongs to the main thread.
+            if (wakeAvailable && !cleanupOnly) mainHandler.post { if (running) wakeAlarm.settle() }
             Log.i(TAG, "MQTT connected (reconnect=$reconnect)")
             journal(if (reconnect) "MQTT reconnected" else "MQTT connected")
             try {
@@ -586,6 +824,11 @@ class MqttStateManager(
          * getting anywhere takes.
          */
         internal const val STUCK_ATTEMPT_ALARMS = 2
+        /** Far longer than a broker on the LAN takes to acknowledge; within the wake lock. */
+        internal const val PROBE_TIMEOUT_MS = 10_000L
+        internal const val WINDOW_SLACK_MS = 1_000L
+        internal const val RECONNECT_AFTER_ABANDON_TRIES = 6
+        internal const val RECONNECT_AFTER_ABANDON_DELAY_MS = 500L
         private const val DISCOVERY_CLEANUP_TIMEOUT_MS = 2_000L
     }
 }

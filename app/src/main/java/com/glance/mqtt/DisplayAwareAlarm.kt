@@ -99,6 +99,9 @@ internal class DisplayAwareAlarm(
         }
     }
 
+    /** The elapsed realtime the armed alarm is due at, or 0 while none is armed. */
+    fun peekDue(): Long = synchronized(lock) { dueAtElapsedMs }
+
     /** Returns the elapsed realtime the alarm was due at, or 0, and forgets it. */
     fun takeDue(): Long = synchronized(lock) {
         dueAtElapsedMs.also { dueAtElapsedMs = 0L }

@@ -13,10 +13,12 @@ import com.glance.diagnostics.Diagnostics
 import com.glance.kiosk.KioskService
 import com.glance.maintenance.MaintenanceSettings
 import com.glance.maintenance.NightlyMaintenancePolicy
+import java.time.Duration
 import java.time.Instant
 import java.time.LocalDateTime
 import java.time.LocalTime
 import java.time.ZoneId
+import java.time.ZonedDateTime
 import java.util.Calendar
 
 /**
@@ -288,11 +290,8 @@ class ScheduleManager(
         ContextCompat.startForegroundService(context, intent)
     }
 
-    private fun parseTime(value: String, fallback: LocalTime): LocalTime {
-        return runCatching { LocalTime.parse(value) }
-            .onFailure { Log.w(TAG, "Invalid schedule time '$value', using $fallback") }
-            .getOrDefault(fallback)
-    }
+    private fun parseTime(value: String, fallback: LocalTime): LocalTime =
+        Companion.parseTime(value, fallback)
 
     companion object {
         private const val TAG = "ScheduleManager"
@@ -310,6 +309,95 @@ class ScheduleManager(
         private val DEFAULT_ON_TIME = LocalTime.of(6, 0)
         private val DEFAULT_OFF_TIME = LocalTime.of(23, 0)
         private val DEFAULT_QUIET_TIME = LocalTime.parse(MaintenanceSettings.DEFAULT_QUIET_TIME)
+        /** Both times occur within any two days; the third covers an offset change between. */
+        private const val TRANSITION_HORIZON_DAYS = 3L
+
+        /**
+         * Whether [now] lies inside the screen schedule's ON window; always true without a
+         * schedule, since the screen may then be meant on at any time.
+         */
+        fun scheduledOn(config: AppConfig, now: LocalTime = LocalTime.now()): Boolean {
+            if (!config.scheduleEnabled) return true
+            val onTime = parseTime(config.screenOnTime, DEFAULT_ON_TIME)
+            val offTime = parseTime(config.screenOffTime, DEFAULT_OFF_TIME)
+            return SchedulePolicy.shouldBeOn(now, onTime, offTime)
+        }
+
+        /**
+         * Milliseconds from [now] to the schedule's next ON or OFF transition, whichever comes
+         * first; null without a schedule or with identical times, which have no transitions.
+         */
+        fun millisUntilNextTransition(
+            config: AppConfig,
+            now: ZonedDateTime = ZonedDateTime.now()
+        ): Long? = windowAt(config, now).millisUntilNextTransition
+
+        /**
+         * The window [now] lies in and the delay to the next transition, both from the same
+         * clock sample, so a read on either side of a transition cannot pair one window with the
+         * other's next transition.
+         */
+        fun windowAt(config: AppConfig, now: ZonedDateTime = ZonedDateTime.now()): ScheduleWindow {
+            if (!config.scheduleEnabled) return ScheduleWindow(on = true, millisUntilNextTransition = null)
+            val onTime = parseTime(config.screenOnTime, DEFAULT_ON_TIME)
+            val offTime = parseTime(config.screenOffTime, DEFAULT_OFF_TIME)
+            if (onTime == offTime) return ScheduleWindow(on = true, millisUntilNextTransition = null)
+            val on = SchedulePolicy.shouldBeOn(now.toLocalTime(), onTime, offTime)
+            return ScheduleWindow(
+                on = on,
+                millisUntilNextTransition = millisUntilWindowChanges(now, on, onTime, offTime)
+            )
+        }
+
+        /**
+         * The first instant after [now] at which [SchedulePolicy], reading the local clock,
+         * leaves the window [on]. Between offset changes the local clock only moves forward, so
+         * the window can change only where it reads one of the two times or where the offset
+         * changes: each occurrence of the ON and OFF times (both of a time that repeats when the
+         * clock goes back, and for a time skipped when it jumps forward, the end of that gap),
+         * and each offset change itself, where the clock jumps across a time. A candidate counts
+         * only if the window there differs, so going back from 02:59 to 02:00 across an 02:30 ON
+         * time ends the ON window, and the repeated 02:30 starts it again.
+         */
+        private fun millisUntilWindowChanges(
+            now: ZonedDateTime,
+            on: Boolean,
+            onTime: LocalTime,
+            offTime: LocalTime
+        ): Long? {
+            val zone = now.zone
+            val rules = zone.rules
+            val horizon = now.toInstant().plus(Duration.ofDays(TRANSITION_HORIZON_DAYS))
+            val candidates = mutableListOf<ZonedDateTime>()
+            for (day in 0L until TRANSITION_HORIZON_DAYS) {
+                val date = now.toLocalDate().plusDays(day)
+                for (time in listOf(onTime, offTime)) {
+                    val local = date.atTime(time)
+                    val offsets = rules.getValidOffsets(local)
+                    if (offsets.isEmpty()) {
+                        candidates += rules.getTransition(local).instant.atZone(zone)
+                    } else {
+                        offsets.forEach { candidates += ZonedDateTime.ofStrict(local, it, zone) }
+                    }
+                }
+            }
+            var offsetChange = rules.nextTransition(now.toInstant())
+            while (offsetChange != null && offsetChange.instant.isBefore(horizon)) {
+                candidates += offsetChange.instant.atZone(zone)
+                offsetChange = rules.nextTransition(offsetChange.instant)
+            }
+            return candidates
+                .filter { it.isAfter(now) }
+                .sortedBy { it.toInstant() }
+                .firstOrNull { SchedulePolicy.shouldBeOn(it.toLocalTime(), onTime, offTime) != on }
+                ?.let { Duration.between(now, it).toMillis() }
+        }
+
+        private fun parseTime(value: String, fallback: LocalTime): LocalTime {
+            return runCatching { LocalTime.parse(value) }
+                .onFailure { Log.w(TAG, "Invalid schedule time '$value', using $fallback") }
+                .getOrDefault(fallback)
+        }
 
         /** @return whole minutes late, or null while the delay is ordinary batching. */
         fun lateMinutes(scheduledAtMs: Long, nowMs: Long): Long? {
@@ -318,6 +406,9 @@ class ScheduleManager(
         }
     }
 }
+
+/** Whether the schedule means the screen on now, and when that next changes; see [ScheduleManager.windowAt]. */
+data class ScheduleWindow(val on: Boolean, val millisUntilNextTransition: Long?)
 
 object SchedulePolicy {
     fun shouldBeOn(now: LocalTime, onTime: LocalTime, offTime: LocalTime): Boolean {
