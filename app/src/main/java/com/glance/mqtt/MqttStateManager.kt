@@ -10,6 +10,7 @@ import com.glance.battery.BatteryStatus
 import com.glance.config.AppConfig
 import com.glance.diagnostics.Diagnostics
 import com.glance.screen.ScheduleManager
+import com.glance.screen.ScheduleWindow
 import org.eclipse.paho.client.mqttv3.IMqttActionListener
 import org.eclipse.paho.client.mqttv3.IMqttDeliveryToken
 import org.eclipse.paho.client.mqttv3.IMqttToken
@@ -45,12 +46,8 @@ class MqttStateManager(
     private val clientFactory: (String, String, AlarmPingSender) -> MqttAsyncClient =
         ::createClient,
     private val journal: (String) -> Unit = { Diagnostics.record(it) },
-    /** Test seam; whether the screen schedule means the screen on now. */
-    private val scheduledOn: () -> Boolean = { ScheduleManager.scheduledOn(config) },
-    /** Test seam; milliseconds to the schedule's next transition, null without one. */
-    private val millisUntilScheduleTransition: () -> Long? = {
-        ScheduleManager.millisUntilNextTransition(config)
-    },
+    /** Test seam; the screen schedule's current window and its next transition. */
+    private val scheduleWindow: () -> ScheduleWindow = { ScheduleManager.windowAt(config) },
     /**
      * False in recovery builds, whose panel hides the wake intervals, so nothing could turn the
      * wakeups off there.
@@ -73,6 +70,11 @@ class MqttStateManager(
     @Volatile private var connecting = false
     private var initialReconnectAttempt = 0
     private var cleanupOnly = false
+    /**
+     * The first connection starts with a clean session: a cleanup is pending, so the broker may
+     * still hold a session the old configuration left, with commands queued while MQTT was off.
+     */
+    private var cleanStart = false
     /** Whether a session was ever up; from then on Paho owns reconnecting. */
     @Volatile private var connectedOnce = false
     private val initialRetry = Runnable { connectWithInitialRetry() }
@@ -133,6 +135,7 @@ class MqttStateManager(
                 return
             }
             cleanupOnly = !config.mqttEnabled
+            cleanStart = pendingCleanup
             val alarmPingSender = AlarmPingSender(
                 context,
                 clientId,
@@ -226,6 +229,7 @@ class MqttStateManager(
         lateinit var timeout: Runnable
         val unsubscribe = obsoleteSubscriptions()
         val expected = discoveryTopics.size + if (unsubscribe.isEmpty()) 0 else 1
+        val unsubscribed = AtomicBoolean(unsubscribe.isEmpty())
 
         fun finish() {
             if (!completed.compareAndSet(false, true)) return
@@ -236,6 +240,13 @@ class MqttStateManager(
             } else {
                 outstanding.forEach { config.queueDiscoveryCleanup(cleanupServerUri, it) }
                 Log.w(TAG, "${outstanding.size} discovery entries queued for retry")
+            }
+            if (!unsubscribed.get()) {
+                // The broker may still hold those subscriptions and queue for them. A queued
+                // removal makes the next start connect once with a clean session, which ends the
+                // session even with MQTT switched off; removing the entry again does no harm.
+                config.queueDiscoveryCleanup(cleanupServerUri, topics.discovery)
+                Log.w(TAG, "MQTT session cleanup queued for retry")
             }
             mainHandler.post(onComplete)
         }
@@ -292,6 +303,7 @@ class MqttStateManager(
                     object : IMqttActionListener {
                         override fun onSuccess(asyncActionToken: IMqttToken?) {
                             Log.i(TAG, "Left ${unsubscribe.size} MQTT subscriptions of the old configuration")
+                            unsubscribed.set(true)
                             settleOne()
                         }
 
@@ -431,7 +443,8 @@ class MqttStateManager(
         fun intervalMs(minutes: Int): Long =
             (minutes * 60_000L).takeIf { it in 1 until keepAliveMs } ?: 0L
 
-        val on = scheduledOn()
+        val window = scheduleWindow()
+        val on = window.on
         val here = intervalMs(
             if (on) keepAliveSettings.wakeMinutesScheduledOn else keepAliveSettings.wakeMinutesScheduledOff
         )
@@ -439,7 +452,7 @@ class MqttStateManager(
             if (on) keepAliveSettings.wakeMinutesScheduledOff else keepAliveSettings.wakeMinutesScheduledOn
         )
         // The slack lands the wakeup inside the next window rather than on its edge.
-        val nextWindow = millisUntilScheduleTransition()
+        val nextWindow = window.millisUntilNextTransition
             ?.takeIf { there > 0L }
             ?.plus(WINDOW_SLACK_MS)
         return listOfNotNull(here.takeIf { it > 0L }, nextWindow).minOrNull() ?: 0L
@@ -578,8 +591,9 @@ class MqttStateManager(
             // A persistent session: while Glance is frozen with the display off, the broker keeps
             // the subscriptions and queues the QoS 1 commands Home Assistant sends, and hands them
             // over on the next connection instead of dropping them. The client ID is stable per
-            // device. A cleanup-only connection, with MQTT switched off, ends the session instead.
-            isCleanSession = cleanupOnly
+            // device. A cleanup-only connection, with MQTT switched off, ends the session instead,
+            // and so does the first connection while a cleanup is pending ([cleanStart]).
+            isCleanSession = cleanupOnly || cleanStart
             connectionTimeout = 10
             // Read on every connection: a settings save reconnects, so a changed switch applies.
             keepAliveInterval = keepAliveSeconds(keepAliveSettings.alarmClockWhileDisplayOff)
@@ -609,6 +623,12 @@ class MqttStateManager(
             connecting = false
             initialReconnectAttempt = 0
             connectedOnce = true
+            if (cleanStart && !cleanupOnly) {
+                // The stale session is gone; Paho reuses these options for its reconnects, so
+                // every later connection is persistent again and resubscribes below.
+                cleanStart = false
+                connectOptions?.isCleanSession = false
+            }
             mainHandler.removeCallbacks(initialRetry)
             // Kept briefly, for the commands the broker hands over right after accepting.
             reconnectAlarm.stop(settle = true)

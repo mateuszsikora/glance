@@ -19,7 +19,6 @@ import java.time.LocalDateTime
 import java.time.LocalTime
 import java.time.ZoneId
 import java.time.ZonedDateTime
-import java.time.temporal.ChronoUnit
 import java.util.Calendar
 
 /**
@@ -329,18 +328,46 @@ class ScheduleManager(
         fun millisUntilNextTransition(
             config: AppConfig,
             now: ZonedDateTime = ZonedDateTime.now()
-        ): Long? {
-            if (!config.scheduleEnabled) return null
+        ): Long? = windowAt(config, now).millisUntilNextTransition
+
+        /**
+         * The window [now] lies in and the delay to the next transition, both from the same
+         * clock sample, so a read on either side of a transition cannot pair one window with the
+         * other's next transition.
+         */
+        fun windowAt(config: AppConfig, now: ZonedDateTime = ZonedDateTime.now()): ScheduleWindow {
+            if (!config.scheduleEnabled) return ScheduleWindow(on = true, millisUntilNextTransition = null)
             val onTime = parseTime(config.screenOnTime, DEFAULT_ON_TIME)
             val offTime = parseTime(config.screenOffTime, DEFAULT_OFF_TIME)
-            if (onTime == offTime) return null
-            return minOf(millisUntil(onTime, now), millisUntil(offTime, now))
+            if (onTime == offTime) return ScheduleWindow(on = true, millisUntilNextTransition = null)
+            return ScheduleWindow(
+                on = SchedulePolicy.shouldBeOn(now.toLocalTime(), onTime, offTime),
+                millisUntilNextTransition = minOf(millisUntil(onTime, now), millisUntil(offTime, now))
+            )
         }
 
         private fun millisUntil(time: LocalTime, now: ZonedDateTime): Long {
-            var next = now.with(time).truncatedTo(ChronoUnit.MINUTES)
-            if (!next.isAfter(now)) next = now.plusDays(1).with(time).truncatedTo(ChronoUnit.MINUTES)
+            var date = now.toLocalDate()
+            var next = instantOf(date.atTime(time), now.zone)
+            while (!next.isAfter(now)) {
+                date = date.plusDays(1)
+                next = instantOf(date.atTime(time), now.zone)
+            }
             return Duration.between(now, next).toMillis()
+        }
+
+        /**
+         * When the local clock first reads [local] or later, as [SchedulePolicy] judges it: a
+         * time skipped by a forward offset change is reached the moment the gap ends (02:30 on a
+         * night the clock jumps from 02:00 to 03:00 is 03:00), and a time that repeats is reached
+         * at its first occurrence.
+         */
+        private fun instantOf(local: LocalDateTime, zone: ZoneId): ZonedDateTime {
+            val rules = zone.rules
+            if (rules.getValidOffsets(local).isEmpty()) {
+                return rules.getTransition(local).instant.atZone(zone)
+            }
+            return ZonedDateTime.ofLocal(local, zone, null)
         }
 
         private fun parseTime(value: String, fallback: LocalTime): LocalTime {
@@ -356,6 +383,9 @@ class ScheduleManager(
         }
     }
 }
+
+/** Whether the schedule means the screen on now, and when that next changes; see [ScheduleManager.windowAt]. */
+data class ScheduleWindow(val on: Boolean, val millisUntilNextTransition: Long?)
 
 object SchedulePolicy {
     fun shouldBeOn(now: LocalTime, onTime: LocalTime, offTime: LocalTime): Boolean {

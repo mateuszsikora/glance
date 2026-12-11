@@ -68,8 +68,7 @@ class MqttStateManagerRetryTest {
             keepAliveSettings = keepAliveSettings,
             clientFactory = { uri, id, ping -> FakeClient(uri, id, ping).also { fake = it } },
             journal = { journal += it },
-            scheduledOn = { scheduledOn },
-            millisUntilScheduleTransition = { transitionMs },
+            scheduleWindow = { com.glance.screen.ScheduleWindow(scheduledOn, transitionMs) },
             wakeAvailable = wakeAvailable
         )
 
@@ -381,6 +380,70 @@ class MqttStateManagerRetryTest {
     }
 
     @Test
+    fun aFailedUnsubscribeQueuesACleanupThatEndsTheSessionLater() {
+        fake.connectionSucceeds(reconnect = false)
+        config.mqttEnabled = false
+
+        manager.removeDiscovery()
+        fake.publishListeners.forEach { it.onSuccess(null) }
+        fake.unsubscribeListeners.single().onFailure(null, MqttException(MqttException.REASON_CODE_CONNECTION_LOST.toInt()))
+        shadowOf(Looper.getMainLooper()).idle()
+
+        val serverUri = MqttEndpoint.serverUri(config.mqttBrokerHost, config.mqttBrokerPort)
+        assertEquals(
+            setOf("homeassistant/light/glance_${MqttContract.sanitizeId(config.mqttDeviceId)}/config"),
+            config.pendingDiscoveryCleanupTopics(serverUri)
+        )
+    }
+
+    @Test
+    fun anUnsubscribeThatNeverAnswersQueuesTheCleanupToo() {
+        fake.connectionSucceeds(reconnect = false)
+        config.mqttEnabled = false
+
+        manager.removeDiscovery()
+        fake.publishListeners.forEach { it.onSuccess(null) }
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(3))
+
+        val serverUri = MqttEndpoint.serverUri(config.mqttBrokerHost, config.mqttBrokerPort)
+        assertEquals(1, config.pendingDiscoveryCleanupTopics(serverUri).size)
+    }
+
+    @Test
+    fun aSuccessfulCleanupQueuesNothing() {
+        fake.connectionSucceeds(reconnect = false)
+        config.mqttEnabled = false
+
+        manager.removeDiscovery()
+        fake.publishListeners.forEach { it.onSuccess(null) }
+        fake.unsubscribeListeners.single().onSuccess(null)
+        shadowOf(Looper.getMainLooper()).idle()
+
+        val serverUri = MqttEndpoint.serverUri(config.mqttBrokerHost, config.mqttBrokerPort)
+        assertTrue(config.pendingDiscoveryCleanupTopics(serverUri).isEmpty())
+    }
+
+    @Test
+    fun aPendingCleanupMakesTheFirstConnectionCleanAndTheRestPersistent() {
+        manager.stop()
+        config.queueDiscoveryCleanup(
+            MqttEndpoint.serverUri(config.mqttBrokerHost, config.mqttBrokerPort),
+            "homeassistant/light/old/config"
+        )
+        manager = newManager()
+        manager.start()
+        val options = fake.connectOptions.single()!!
+        // Commands queued while MQTT was off are dropped with the stale session.
+        assertTrue(options.isCleanSession)
+
+        fake.connectionSucceeds(reconnect = false)
+
+        // Paho reconnects with the same options object.
+        assertFalse(options.isCleanSession)
+        assertFalse(manager.buildConnectOptions().isCleanSession)
+    }
+
+    @Test
     fun anUnchangedConfigurationLeavesTheSubscriptionsAlone() {
         fake.connectionSucceeds(reconnect = false)
 
@@ -581,6 +644,7 @@ class MqttStateManagerRetryTest {
             callback: IMqttActionListener
         ): IMqttToken? {
             connectFailure?.let { throw it }
+            connectOptions += options
             connects += callback
             inFlight = callback
             return null
@@ -616,8 +680,11 @@ class MqttStateManagerRetryTest {
         override fun publish(topic: String?, message: MqttMessage?): IMqttDeliveryToken? = null
 
         val publishes = mutableListOf<Pair<String, MqttMessage>>()
+        val publishListeners = mutableListOf<IMqttActionListener>()
         val probes = mutableListOf<IMqttActionListener>()
         val unsubscribed = mutableListOf<Array<String>>()
+        val unsubscribeListeners = mutableListOf<IMqttActionListener>()
+        val connectOptions = mutableListOf<MqttConnectOptions?>()
         /** Reconnects refused as CLIENT_DISCONNECTING, as just after a forced disconnect. */
         var disconnectingReconnects = 0
 
@@ -632,6 +699,7 @@ class MqttStateManagerRetryTest {
             callback: IMqttActionListener
         ): IMqttDeliveryToken? {
             publishes += topic to message
+            publishListeners += callback
             if (topic.endsWith("/probe")) probes += callback
             return null
         }
@@ -642,6 +710,7 @@ class MqttStateManagerRetryTest {
             callback: IMqttActionListener
         ): IMqttToken? {
             unsubscribed += topicFilters
+            unsubscribeListeners += callback
             return null
         }
 

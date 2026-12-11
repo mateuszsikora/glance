@@ -340,4 +340,53 @@ class ScheduleManagerTest {
         config.scheduleEnabled = false
         assertNull(ScheduleManager.millisUntilNextTransition(config, at(6, 0)))
     }
+
+    @Test
+    fun aTimeSkippedByTheSpringForwardIsReachedWhenTheGapEnds() {
+        val config = AppConfig(ApplicationProvider.getApplicationContext()).apply {
+            scheduleEnabled = true
+            screenOnTime = "02:30"
+            screenOffTime = "23:00"
+        }
+        val zone = ZoneId.of("Europe/Warsaw")
+        // On 2026-03-29 the clock jumps from 02:00 to 03:00; the schedule reads 03:00 as ON.
+        val before = java.time.ZonedDateTime.of(2026, 3, 29, 1, 59, 0, 0, zone)
+
+        val window = ScheduleManager.windowAt(config, before)
+
+        assertFalse(window.on)
+        assertEquals(60_000L, window.millisUntilNextTransition)
+        assertTrue(ScheduleManager.windowAt(config, before.plusMinutes(1)).on)
+    }
+
+    @Test
+    fun aRepeatedTimeIsReachedAtItsFirstOccurrence() {
+        val config = AppConfig(ApplicationProvider.getApplicationContext()).apply {
+            scheduleEnabled = true
+            screenOnTime = "02:30"
+            screenOffTime = "23:00"
+        }
+        val zone = ZoneId.of("Europe/Warsaw")
+        // On 2026-10-25 the clock goes back from 03:00 to 02:00, so 02:30 happens twice.
+        val before = java.time.ZonedDateTime.of(2026, 10, 25, 2, 0, 0, 0, zone)
+            .withEarlierOffsetAtOverlap()
+
+        assertEquals(30 * 60_000L, ScheduleManager.millisUntilNextTransition(config, before))
+    }
+
+    @Test
+    fun theWindowAndItsTransitionComeFromOneClockSample() {
+        val config = AppConfig(ApplicationProvider.getApplicationContext()).apply {
+            scheduleEnabled = true
+            screenOnTime = "06:25"
+            screenOffTime = "23:20"
+        }
+        val zone = ZoneId.of("Europe/Warsaw")
+        val justBefore = java.time.ZonedDateTime.of(2026, 12, 10, 23, 19, 59, 0, zone)
+
+        val window = ScheduleManager.windowAt(config, justBefore)
+
+        assertTrue(window.on)
+        assertEquals(1_000L, window.millisUntilNextTransition)
+    }
 }
