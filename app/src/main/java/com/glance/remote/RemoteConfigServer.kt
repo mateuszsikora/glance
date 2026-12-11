@@ -8,6 +8,7 @@ import com.glance.diagnostics.Diagnostics
 import com.glance.diagnostics.KernelMemoryTrend
 import com.glance.diagnostics.MemoryTrend
 import com.glance.maintenance.MaintenanceSettings
+import com.glance.mqtt.MqttKeepAliveSettings
 import com.glance.settings.ContentProfileDraft
 import com.glance.settings.DebugInfoProvider
 import com.glance.settings.DebugInfoSnapshot
@@ -815,6 +816,7 @@ internal class RemoteConfigHttpHandler(
                               <input id="mqttDiscoveryPrefix" name="mqttDiscoveryPrefix" value="${value("mqttDiscoveryPrefix", values.mqttDiscoveryPrefix)}" spellcheck="false"></div>
                           </div>
                           ${keepAliveOption(checked("mqttAlarmClockKeepAlive", values.mqttAlarmClockKeepAlive))}
+                          ${wakeOptions(values, submittedValues)}
                         </div>
                       </section>
 
@@ -1150,6 +1152,40 @@ internal class RemoteConfigHttpHandler(
             "deep Doze while the display is off, and on a Huawei test tablet the kernel kept 5-11 MB " +
             "of memory a night that only a reboot releases, so turn on the scheduled tablet reboot in " +
             "the Memory section as well. On by default on Huawei and Honor tablets only.</p>"
+    }
+
+    private fun wakeOptions(values: RemoteConfigSnapshot, submittedValues: Map<String, String>?): String {
+        if (!keepAliveOptionAvailable) return ""
+        fun select(name: String, stored: Int): String {
+            val selected = submittedValues?.get(name) ?: stored.toString()
+            return "<select id=\"$name\" name=\"$name\">" +
+                MqttKeepAliveSettings.WAKE_MINUTES.joinToString("") { minutes ->
+                    "<option value=\"$minutes\"" + (if (minutes.toString() == selected) " selected" else "") +
+                        ">${escapeHtml(wakeLabel(minutes))}</option>"
+                } + "</select>"
+        }
+        return "<div class=\"grid two\">" +
+            "<div class=\"field\"><label for=\"mqttWakeMinutesScheduledOn\">Check for commands with the display off " +
+            "<small>schedule ON window, or always without a schedule</small></label>" +
+            select("mqttWakeMinutesScheduledOn", values.mqttWakeMinutesScheduledOn) + "</div>" +
+            "<div class=\"field\"><label for=\"mqttWakeMinutesScheduledOff\">Check for commands with the display off " +
+            "<small>schedule OFF window</small></label>" +
+            select("mqttWakeMinutesScheduledOff", values.mqttWakeMinutesScheduledOff) + "</div>" +
+            "</div><p class=\"hint\">With the display off, Huawei's EMUI freezes Glance and closes its " +
+            "connection to the broker, so a command from Home Assistant, such as turning the screen on, " +
+            "waits at the broker until Glance next wakes. These wake Glance that often to collect it; " +
+            "otherwise it waits for the keep-alive, up to 15 or 30 minutes. A tablet that stays " +
+            "connected with the display off gets commands at once and needs neither, so the ON window " +
+            "checks every minute by default only on Huawei and Honor. Each wakeup costs a little " +
+            "battery, and like the keep-alive it is an alarm clock where the switch above is on; " +
+            "without that switch Android's Doze lets an app's alarms through only every few minutes, " +
+            "shared with the keep-alive, so short intervals do not hold there.</p>"
+    }
+
+    private fun wakeLabel(minutes: Int): String = when (minutes) {
+        0 -> "With the keep-alive only"
+        1 -> "Every minute"
+        else -> "Every $minutes minutes"
     }
 
     private fun checkbox(

@@ -42,9 +42,37 @@ class MqttKeepAliveSettings(
         get() = prefs.getBoolean(KEY_ALARM_CLOCK, defaultFor(manufacturer))
         set(value) = prefs.edit().putBoolean(KEY_ALARM_CLOCK, value).apply()
 
+    /**
+     * Minutes between the wakeups that check the session while the display is off inside the
+     * screen schedule's ON window, or all day without a schedule; one of [WAKE_MINUTES]. 0 leaves
+     * it to the keep-alive. See [MqttWakeAlarm]. Every minute by default on the vendors whose app
+     * hibernation closes the session ([defaultFor]); elsewhere the session survives the display
+     * going off, so commands arrive at once and the default is 0.
+     */
+    var wakeMinutesScheduledOn: Int
+        get() = prefs.getInt(KEY_WAKE_ON, wakeOnDefault).takeIf { it in WAKE_MINUTES }
+            ?: wakeOnDefault
+        set(value) = prefs.edit().putInt(KEY_WAKE_ON, value).apply()
+
+    /** As [wakeMinutesScheduledOn], inside the schedule's OFF window. */
+    var wakeMinutesScheduledOff: Int
+        get() = prefs.getInt(KEY_WAKE_OFF, DEFAULT_WAKE_MINUTES_OFF).takeIf { it in WAKE_MINUTES }
+            ?: DEFAULT_WAKE_MINUTES_OFF
+        set(value) = prefs.edit().putInt(KEY_WAKE_OFF, value).apply()
+
+    private val wakeOnDefault = defaultWakeMinutesOnFor(manufacturer)
+
     companion object {
         private const val PREFS_NAME = "glance_mqtt_keep_alive"
         private const val KEY_ALARM_CLOCK = "alarm_clock_while_display_off"
+        private const val KEY_WAKE_ON = "wake_minutes_scheduled_on"
+        private const val KEY_WAKE_OFF = "wake_minutes_scheduled_off"
+
+        /** 0 means no wakeups of their own: only the keep-alive, as before they existed. */
+        val WAKE_MINUTES = listOf(0, 1, 2, 5, 10, 15)
+        const val DEFAULT_WAKE_MINUTES_OFF = 0
+
+        fun defaultWakeMinutesOnFor(manufacturer: String): Int = if (defaultFor(manufacturer)) 1 else 0
 
         /** Vendors whose app hibernation is known to hold the ordinary keep-alive alarm back. */
         private val HIBERNATING_VENDORS = setOf("huawei", "honor")

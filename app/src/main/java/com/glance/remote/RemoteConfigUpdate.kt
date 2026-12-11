@@ -39,6 +39,8 @@ internal data class RemoteConfigSnapshot(
     val mqttDeviceName: String,
     val mqttDiscoveryPrefix: String,
     val mqttAlarmClockKeepAlive: Boolean,
+    val mqttWakeMinutesScheduledOn: Int,
+    val mqttWakeMinutesScheduledOff: Int,
     val remoteConfigEnabled: Boolean,
     val updateUrl: String,
     val autoUpdateEnabled: Boolean,
@@ -96,6 +98,8 @@ internal class RemoteConfigUpdater(
             mqttDeviceName = config.mqttDeviceName,
             mqttDiscoveryPrefix = config.mqttDiscoveryPrefix,
             mqttAlarmClockKeepAlive = keepAlive.alarmClockWhileDisplayOff,
+            mqttWakeMinutesScheduledOn = keepAlive.wakeMinutesScheduledOn,
+            mqttWakeMinutesScheduledOff = keepAlive.wakeMinutesScheduledOff,
             remoteConfigEnabled = config.remoteConfigEnabled,
             updateUrl = config.updateUrl,
             autoUpdateEnabled = config.autoUpdateEnabled,
@@ -219,6 +223,19 @@ internal class RemoteConfigUpdater(
             return error("MQTT discovery prefix contains invalid characters.")
         }
 
+        // A client that does not know these fields keeps the stored choices.
+        val wakeOnField = parameters["mqttWakeMinutesScheduledOn"]
+        val wakeOnMinutes = wakeOnField?.toIntOrNull()
+        val wakeOffField = parameters["mqttWakeMinutesScheduledOff"]
+        val wakeOffMinutes = wakeOffField?.toIntOrNull()
+        if (keepAliveOptionAvailable && (
+                (wakeOnField != null && wakeOnMinutes !in MqttKeepAliveSettings.WAKE_MINUTES) ||
+                    (wakeOffField != null && wakeOffMinutes !in MqttKeepAliveSettings.WAKE_MINUTES)
+                )
+        ) {
+            return error("Unknown MQTT wake interval.")
+        }
+
         val updateUrl = parameters["updateUrl"].orEmpty().trim()
         if (!ConfigValidator.isValidUpdateUrl(updateUrl)) {
             return error("Update manifest URL must use http:// or https://.")
@@ -293,6 +310,8 @@ internal class RemoteConfigUpdater(
         }
         if (keepAliveOptionAvailable) {
             keepAlive.alarmClockWhileDisplayOff = parameters.hasCheckbox("mqttAlarmClockKeepAlive")
+            if (wakeOnMinutes != null) keepAlive.wakeMinutesScheduledOn = wakeOnMinutes
+            if (wakeOffMinutes != null) keepAlive.wakeMinutesScheduledOff = wakeOffMinutes
         }
         diagnostics.enabled = parameters.hasCheckbox("diagnosticLogEnabled")
 

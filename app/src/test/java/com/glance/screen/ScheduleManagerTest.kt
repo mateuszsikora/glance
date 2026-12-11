@@ -304,4 +304,40 @@ class ScheduleManagerTest {
 
     private fun ShadowAlarmManager.ScheduledAlarm.localTime(): LocalTime =
         Instant.ofEpochMilli(triggerAtMs).atZone(ZoneId.systemDefault()).toLocalTime()
+
+    @Test
+    fun scheduledOnFollowsTheWindowAndHoldsAllDayWithoutASchedule() {
+        val config = AppConfig(ApplicationProvider.getApplicationContext()).apply {
+            scheduleEnabled = false
+            screenOnTime = "06:25"
+            screenOffTime = "23:20"
+        }
+        assertTrue(ScheduleManager.scheduledOn(config, LocalTime.of(3, 0)))
+
+        config.scheduleEnabled = true
+        assertFalse(ScheduleManager.scheduledOn(config, LocalTime.of(3, 0)))
+        assertTrue(ScheduleManager.scheduledOn(config, LocalTime.of(6, 25)))
+        assertFalse(ScheduleManager.scheduledOn(config, LocalTime.of(23, 20)))
+    }
+
+    @Test
+    fun theNextTransitionIsTheNearerOfTheTwoTimes() {
+        val config = AppConfig(ApplicationProvider.getApplicationContext()).apply {
+            scheduleEnabled = true
+            screenOnTime = "06:25"
+            screenOffTime = "23:20"
+        }
+        val zone = ZoneId.of("Europe/Warsaw")
+        fun at(hour: Int, minute: Int) = java.time.ZonedDateTime.of(2026, 12, 10, hour, minute, 0, 0, zone)
+
+        assertEquals(25 * 60_000L, ScheduleManager.millisUntilNextTransition(config, at(6, 0)))
+        assertEquals(20 * 60_000L, ScheduleManager.millisUntilNextTransition(config, at(23, 0)))
+        // Past both times today, the ON time tomorrow is next.
+        assertEquals((6 * 60 + 55) * 60_000L, ScheduleManager.millisUntilNextTransition(config, at(23, 30)))
+        // Exactly at a transition, the next one is the other time.
+        assertEquals((16 * 60 + 55) * 60_000L, ScheduleManager.millisUntilNextTransition(config, at(6, 25)))
+
+        config.scheduleEnabled = false
+        assertNull(ScheduleManager.millisUntilNextTransition(config, at(6, 0)))
+    }
 }

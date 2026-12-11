@@ -13,10 +13,13 @@ import com.glance.diagnostics.Diagnostics
 import com.glance.kiosk.KioskService
 import com.glance.maintenance.MaintenanceSettings
 import com.glance.maintenance.NightlyMaintenancePolicy
+import java.time.Duration
 import java.time.Instant
 import java.time.LocalDateTime
 import java.time.LocalTime
 import java.time.ZoneId
+import java.time.ZonedDateTime
+import java.time.temporal.ChronoUnit
 import java.util.Calendar
 
 /**
@@ -288,11 +291,8 @@ class ScheduleManager(
         ContextCompat.startForegroundService(context, intent)
     }
 
-    private fun parseTime(value: String, fallback: LocalTime): LocalTime {
-        return runCatching { LocalTime.parse(value) }
-            .onFailure { Log.w(TAG, "Invalid schedule time '$value', using $fallback") }
-            .getOrDefault(fallback)
-    }
+    private fun parseTime(value: String, fallback: LocalTime): LocalTime =
+        Companion.parseTime(value, fallback)
 
     companion object {
         private const val TAG = "ScheduleManager"
@@ -310,6 +310,44 @@ class ScheduleManager(
         private val DEFAULT_ON_TIME = LocalTime.of(6, 0)
         private val DEFAULT_OFF_TIME = LocalTime.of(23, 0)
         private val DEFAULT_QUIET_TIME = LocalTime.parse(MaintenanceSettings.DEFAULT_QUIET_TIME)
+
+        /**
+         * Whether [now] lies inside the screen schedule's ON window; always true without a
+         * schedule, since the screen may then be meant on at any time.
+         */
+        fun scheduledOn(config: AppConfig, now: LocalTime = LocalTime.now()): Boolean {
+            if (!config.scheduleEnabled) return true
+            val onTime = parseTime(config.screenOnTime, DEFAULT_ON_TIME)
+            val offTime = parseTime(config.screenOffTime, DEFAULT_OFF_TIME)
+            return SchedulePolicy.shouldBeOn(now, onTime, offTime)
+        }
+
+        /**
+         * Milliseconds from [now] to the schedule's next ON or OFF transition, whichever comes
+         * first; null without a schedule or with identical times, which have no transitions.
+         */
+        fun millisUntilNextTransition(
+            config: AppConfig,
+            now: ZonedDateTime = ZonedDateTime.now()
+        ): Long? {
+            if (!config.scheduleEnabled) return null
+            val onTime = parseTime(config.screenOnTime, DEFAULT_ON_TIME)
+            val offTime = parseTime(config.screenOffTime, DEFAULT_OFF_TIME)
+            if (onTime == offTime) return null
+            return minOf(millisUntil(onTime, now), millisUntil(offTime, now))
+        }
+
+        private fun millisUntil(time: LocalTime, now: ZonedDateTime): Long {
+            var next = now.with(time).truncatedTo(ChronoUnit.MINUTES)
+            if (!next.isAfter(now)) next = now.plusDays(1).with(time).truncatedTo(ChronoUnit.MINUTES)
+            return Duration.between(now, next).toMillis()
+        }
+
+        private fun parseTime(value: String, fallback: LocalTime): LocalTime {
+            return runCatching { LocalTime.parse(value) }
+                .onFailure { Log.w(TAG, "Invalid schedule time '$value', using $fallback") }
+                .getOrDefault(fallback)
+        }
 
         /** @return whole minutes late, or null while the delay is ordinary batching. */
         fun lateMinutes(scheduledAtMs: Long, nowMs: Long): Long? {

@@ -109,6 +109,21 @@ class MqttReconnectAlarmTest {
     }
 
     @Test
+    fun stoppingOnceConnectedKeepsTheWakeLockOnlyBriefly() {
+        val alarm = MqttReconnectAlarm(context, "glance_tablet", { false }) {}
+        alarm.start()
+        shadowAlarmManager.fireAlarm(shadowAlarmManager.scheduledAlarms.single())
+        shadowOf(Looper.getMainLooper()).idle()
+
+        alarm.stop(settle = true)
+
+        // Held for the commands that follow the connection; Android releases it after the
+        // shortened timeout, which Robolectric does not simulate.
+        assertTrue(ShadowPowerManager.getLatestWakeLock().isHeld)
+        assertFalse(alarm.isActive)
+    }
+
+    @Test
     fun startingAgainKeepsTheBackoff() {
         val alarm = MqttReconnectAlarm(context, "glance_tablet", { false }) {}
         alarm.start()

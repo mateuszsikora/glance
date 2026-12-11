@@ -65,13 +65,14 @@ class MqttReconnectAlarm(
     }
 
     /**
-     * Cancels the retries, as when the session is up again or MQTT stops.
+     * Cancels the retries, as when the session is up again or MQTT stops. With [settle], a retry's
+     * wake lock is shortened to [MqttWakeAlarm.SETTLE_MS] instead of released.
      *
      * Does nothing to the alarm while none is running. A stopped manager's alarm stays stopped,
      * but a late Paho callback of that manager may still stop it after the next manager armed
      * its own; both share the client ID, so cancelling would cancel the next manager's alarm.
      */
-    fun stop() {
+    fun stop(settle: Boolean = false) {
         synchronized(lock) {
             if (active) {
                 active = false
@@ -79,7 +80,10 @@ class MqttReconnectAlarm(
                 alarm.release()
             }
         }
-        if (wakeLock.isHeld) runCatching { wakeLock.release() }
+        if (!wakeLock.isHeld) return
+        // The session is up: the commands a persistent session kept follow at once, so the
+        // processor stays up a moment longer for them instead of the full retry timeout.
+        if (settle) wakeLock.acquire(MqttWakeAlarm.SETTLE_MS) else runCatching { wakeLock.release() }
     }
 
     private fun fire() {
